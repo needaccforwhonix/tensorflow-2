@@ -15,7 +15,9 @@ limitations under the License.
 
 // XLA-specific sequence and range Ops.
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #include "absl/status/statusor.h"
@@ -63,7 +65,7 @@ absl::StatusOr<xla::XlaOp> CreateRangeTensor(
     }
   }
   int64_t size;
-  if constexpr (std::is_integral<T>::value) {
+  if constexpr (std::is_integral_v<T>) {
     int64_t start_i = static_cast<int64_t>(start);
     int64_t limit_i = static_cast<int64_t>(limit);
     int64_t delta_i = static_cast<int64_t>(delta);

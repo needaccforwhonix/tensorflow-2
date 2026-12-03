@@ -125,15 +125,18 @@ __global__ void SortedSegmentReductionCustomKernel(
       // Decide whether to write result to global memory. Result is only written
       // to global memory if we move to another segment. Otherwise we can keep
       // accumulating locally.
-      if (current_output_segment_id > last_output_segment_id) {
-        const Index output_index =
-            last_output_segment_id * inner_dim_size + segment_offset;
-        // Decide whether to write result to global memory using atomic
-        // operations.
-        if (last_output_segment_id == first_segment_id) {
-          AtomicReductionF()(output + output_index, reduce_res);
-        } else {
-          ReductionF()(output + output_index, reduce_res);
+      if (last_output_segment_id < current_output_segment_id) {
+        if (last_output_segment_id >= 0 &&
+            last_output_segment_id < output_outer_dim_size) {
+          const Index output_index =
+              last_output_segment_id * inner_dim_size + segment_offset;
+          // Decide whether to write result to global memory using atomic
+          // operations.
+          if (last_output_segment_id == first_segment_id) {
+            AtomicReductionF()(output + output_index, reduce_res);
+          } else {
+            ReductionF()(output + output_index, reduce_res);
+          }
         }
         reduce_res = initial_value;
       }
@@ -146,9 +149,12 @@ __global__ void SortedSegmentReductionCustomKernel(
     // For the last result in a strip, always write using atomic operations
     // due to possible race conditions with threads computing
     // the following strip.
-    const Index output_index =
-        last_output_segment_id * inner_dim_size + segment_offset;
-    AtomicReductionF()(output + output_index, reduce_res);
+    if (last_output_segment_id >= 0 &&
+        last_output_segment_id < output_outer_dim_size) {
+      const Index output_index =
+          last_output_segment_id * inner_dim_size + segment_offset;
+      AtomicReductionF()(output + output_index, reduce_res);
+    }
   }
 }
 
@@ -568,7 +574,7 @@ absl::Status SegmentReduceGPUImplNoInnerDim(
   // when Tvec != Treducevec; the result is only used if Tvec == Treducevec.
   Treducevec* output_raw_ptr = reinterpret_cast<Treducevec*>(output_vec);
   Tensor output_raw;
-  bool need_temp_output = !std::is_same<Tvec, Treducevec>::value;
+  bool need_temp_output = !std::is_same_v<Tvec, Treducevec>;
   if (need_temp_output) {
     // Note: We must allocate and reinterpret as bytes because Treducevec may
     // be a vector type and they are not supported as Tensor dtypes.
@@ -585,7 +591,7 @@ absl::Status SegmentReduceGPUImplNoInnerDim(
   TF_RETURN_IF_ERROR(GpuSegmentedReduce(ctx, nsegments, reduce_op,
                                         Treducevec(initial_value), input_iter,
                                         segment_offsets, output_raw_ptr));
-  bool need_epilogue = !std::is_same<Tvec, Treducevec>::value ||
+  bool need_epilogue = !std::is_same_v<Tvec, Treducevec> ||
                        initial_value != empty_segment_value || is_mean ||
                        is_sqrtn;
   if (need_epilogue) {
@@ -1315,7 +1321,7 @@ struct SparseSegmentGradV2Functor<GPUDevice, T, Tindices, Tsegmentids> {
     using TindicesCompact = int32_t;
     Tensor tmp_indices_internal;
     const TindicesCompact* indices_internal_ptr;
-    if constexpr (std::is_same<Tindices, TindicesCompact>::value) {
+    if constexpr (std::is_same_v<Tindices, TindicesCompact>) {
       indices_internal_ptr = indices_vec.data();
     } else {
       OP_REQUIRES_OK_ASYNC(

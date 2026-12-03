@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <variant>
@@ -522,7 +523,6 @@ mlir::Value EmitDeviceInvocationCount(mlir::ImplicitLocOpBuilder& b,
   // SignalBuffers[rank]
   mlir::Value local_signal_buffer_i64 = ttir::LoadOp::create(
       b, ttir::AddPtrOp::create(b, ptr_to_i64_type, signal_buffers_i64, rank),
-      ttir::CacheModifier::NONE, ttir::EvictionPolicy::NORMAL,
       /*isVolatile=*/false);
   mlir::Value local_signal_buffer =
       ttir::IntToPtrOp::create(b, ptr_to_i32_type, local_signal_buffer_i64);
@@ -553,9 +553,8 @@ mlir::Value EmitDeviceInvocationCount(mlir::ImplicitLocOpBuilder& b,
   mlir::Value counter_ptr = ttir::AddPtrOp::create(
       b, ptr_to_i32_type, local_signal_buffer, counter_index);
   // Volatile to make sure that every launch reads the counter from memory.
-  mlir::Value counter = ttir::LoadOp::create(
-      b, counter_ptr, ttir::CacheModifier::NONE, ttir::EvictionPolicy::NORMAL,
-      /*isVolatile=*/true);
+  mlir::Value counter =
+      ttir::LoadOp::create(b, counter_ptr, /*isVolatile=*/true);
   return arith::AddIOp::create(
       b, counter, arith::ConstantOp::create(b, b.getI32IntegerAttr(1)));
 }
@@ -607,8 +606,6 @@ mlir::Value EmitRemoteBufferPtr(mlir::ImplicitLocOpBuilder& b,
   mlir::Value remote_buf_i64 =
       ttir::LoadOp::create(b,                             //
                            remote_buf_ptr_addr,           //
-                           ttir::CacheModifier::NONE,     //
-                           ttir::EvictionPolicy::NORMAL,  //
                            /*isVolatile=*/false);         //
   mlir::Value remote_buf_ptr_base = ttir::IntToPtrOp::create(
       b, ptr_to_elem_type, remote_buf_i64,
@@ -741,12 +738,10 @@ class ReductionEmitter {
     );
     // tensor<tile_shape, elem_storage_type>
     auto next_tile = mlir::cast<xtile::TensorValue>(
-        ttir::LoadOp::create(builder_,                      //
-                             ptrs,                          //
-                             mask,                          //
-                             /*other=*/mlir::Value(),       //
-                             ttir::CacheModifier::NONE,     //
-                             ttir::EvictionPolicy::NORMAL,  //
+        ttir::LoadOp::create(builder_,                 //
+                             ptrs,                     //
+                             mask,                     //
+                             /*other=*/mlir::Value(),  //
                              /*isVolatile=*/false)
             .getResult());
     // Workaround(i1_to_i8_workaround) as in fusion_emitter.
@@ -801,8 +796,7 @@ class ReductionEmitter {
         shape                             // The tile shape.
     );
     ttir::StoreOp::create(builder_, ptrs, storage_tile,
-                          /*mask=*/mask, ttir::CacheModifier::NONE,
-                          ttir::EvictionPolicy::NORMAL);
+                          /*mask=*/mask);
     return mlir::success();
   }
 
@@ -988,12 +982,10 @@ class AllReduceEmitter : public ReductionEmitter {
                                remote_buffers, rank_ids_i64);
     // Load the 64-bit addresses from the table
     // tensor<world_size x i64>
-    remote_buffers = ttir::LoadOp::create(builder_,                      //
-                                          remote_buffers,                //
-                                          /*mask=*/mlir::Value(),        //
-                                          /*other=*/mlir::Value(),       //
-                                          ttir::CacheModifier::NONE,     //
-                                          ttir::EvictionPolicy::NORMAL,  //
+    remote_buffers = ttir::LoadOp::create(builder_,                 //
+                                          remote_buffers,           //
+                                          /*mask=*/mlir::Value(),   //
+                                          /*other=*/mlir::Value(),  //
                                           /*isVolatile=*/false)
                          .getResult();
     // tensor<world_size x !ptr<elem_type>>
@@ -1072,12 +1064,10 @@ class AllReduceEmitter : public ReductionEmitter {
         tile_shape);
     // The final gather load tensor<tile_shape x elem_type>
     return mlir::cast<xtile::TensorValue>(
-        ttir::LoadOp::create(builder_,                      //
-                             final_ptrs,                    //
-                             mask,                          //
-                             /*other=*/mlir::Value(),       //
-                             ttir::CacheModifier::NONE,     //
-                             ttir::EvictionPolicy::NORMAL,  //
+        ttir::LoadOp::create(builder_,                 //
+                             final_ptrs,               //
+                             mask,                     //
+                             /*other=*/mlir::Value(),  //
                              /*isVolatile=*/false)
             .getResult());
   }
@@ -1849,13 +1839,40 @@ absl::Status FlattenReduceScatterFusion(
       << " is not divisible by the number of devices " << num_devices;
   const int64_t inner_elements = num_output_elements / num_devices;
   const PrimitiveType element_type = original_output_shape.element_type();
-  // Input [R * R, OutputSize / R] and output [R, OutputSize / R]: shard `s` of
-  // the input is rows [s * R, (s + 1) * R) and every output row is reduced from
-  // one input row of each rank.
-  const Shape flat_input_shape = ShapeUtil::MakeShapeWithDenseLayout(
-      element_type, {num_devices * num_devices, inner_elements}, {1, 0});
-  const Shape flat_output_shape = ShapeUtil::MakeShapeWithDenseLayout(
-      element_type, {num_devices, inner_elements}, {1, 0});
+  // When `inner_elements` is not a power of two (e.g. 12288), a 2D
+  // [R, OutputSize / R] shape rounds the inner tile size up to a power of two
+  // in GreedyPowerOfTwoTiles, which can drop the grid below the target block
+  // count from ReduceScatterLaunchDimensions (e.g. 48 blocks instead of 64).
+  // Factor out up to `kReduceScatterMaxBlocksPerGrid / R` blocks into a middle
+  // dimension [R, B, OutputSize / (R * B)] so GreedyPowerOfTwoTiles can assign
+  // blocks along that dimension without rounding `inner_elements` as a single
+  // power of two.
+  const int64_t max_blocks_per_rank =
+      std::max<int64_t>(1, kReduceScatterMaxBlocksPerGrid / num_devices);
+  const int64_t inner_blocks =
+      llvm::has_single_bit(static_cast<uint64_t>(inner_elements))
+          ? 1
+          : std::gcd(inner_elements, max_blocks_per_rank);
+  Shape flat_input_shape;
+  Shape flat_output_shape;
+  if (inner_blocks > 1) {
+    flat_input_shape = ShapeUtil::MakeShapeWithDenseLayout(
+        element_type,
+        {num_devices * num_devices, inner_blocks,
+         inner_elements / inner_blocks},
+        {2, 1, 0});
+    flat_output_shape = ShapeUtil::MakeShapeWithDenseLayout(
+        element_type,
+        {num_devices, inner_blocks, inner_elements / inner_blocks}, {2, 1, 0});
+  } else {
+    // Input [R * R, OutputSize / R] and output [R, OutputSize / R]: shard `s`
+    // of the input is rows [s * R, (s + 1) * R) and every output row is reduced
+    // from one input row of each rank.
+    flat_input_shape = ShapeUtil::MakeShapeWithDenseLayout(
+        element_type, {num_devices * num_devices, inner_elements}, {1, 0});
+    flat_output_shape = ShapeUtil::MakeShapeWithDenseLayout(
+        element_type, {num_devices, inner_elements}, {1, 0});
+  }
   if (original_input_shape == flat_input_shape &&
       original_output_shape == flat_output_shape &&
       rs->scatter_dimension() == 0) {

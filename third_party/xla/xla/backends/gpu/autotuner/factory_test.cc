@@ -28,10 +28,12 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/autotuner/backends.pb.h"
 #include "xla/backends/autotuner/codegen_backend.h"
+#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
+#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/platform.h"
@@ -95,6 +97,8 @@ class FactoryTest : public xla::HloHardwareIndependentTestBase,
         compiler_(GetCompilerForPlatform(platform_)),
         stream_executor_(GetStreamExecutor(platform_)),
         target_config_(stream_executor_),
+        debug_options_(
+            HloHardwareIndependentTestBase::GetDebugOptionsForTest()),
         allocator_(stream_executor_) {}
 };
 
@@ -112,12 +116,13 @@ TEST_P(FactoryTest, GetCodegenBackends) {
     mlir::MLIRContext mlir_context;
     AliasInfo alias_info;
     xla::RegisterSymbolicExprStorage(&mlir_context);
+    MlirContextPool mlir_context_pool(CreateMlirContext);
     std::vector<std::unique_ptr<CodegenBackend>> backends =
         get_codegen_backends(
             stream_executor_, &allocator_, &debug_options_, compiler_.get(),
             &target_config_, &alias_info, &mlir_context,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, GetParam().names,
-            /*thread_pool=*/nullptr, /*mlir_context_pool=*/nullptr);
+            /*thread_pool=*/nullptr, &mlir_context_pool);
     EXPECT_EQ(backends.size(), GetParam().expected_num_backends);
   } else {
     GTEST_SKIP() << "Skipping test for platform " << platform_->id();
